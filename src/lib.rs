@@ -33,6 +33,9 @@
 //!     WeightedSum { recency: 0.3, confidence: 0.4, relevance: 0.3 }
 //! ```
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
 use serde::{Deserialize, Serialize};
 
 /// A tile to be ranked.
@@ -41,8 +44,8 @@ pub struct Tile {
     pub id: String,
     pub score: f64,
     pub confidence: f64,
-    pub recency: f64,      // seconds since epoch, higher = newer
-    pub relevance: f64,    // 0.0-1.0
+    pub recency: f64,   // seconds since epoch, higher = newer
+    pub relevance: f64, // 0.0-1.0
     pub room: String,
     pub tags: Vec<String>,
 }
@@ -75,7 +78,11 @@ pub struct ScoringWeights {
 
 impl Default for ScoringWeights {
     fn default() -> Self {
-        Self { recency: 0.3, confidence: 0.4, relevance: 0.3 }
+        Self {
+            recency: 0.3,
+            confidence: 0.4,
+            relevance: 0.3,
+        }
     }
 }
 
@@ -83,7 +90,7 @@ impl Default for ScoringWeights {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RankConfig {
     pub weights: ScoringWeights,
-    pub recency_half_life: f64,  // seconds — score halves every N seconds
+    pub recency_half_life: f64, // seconds — score halves every N seconds
     pub max_results: usize,
     pub min_confidence: f64,
     pub tag_boosts: Vec<(String, f64)>,
@@ -94,7 +101,7 @@ impl Default for RankConfig {
     fn default() -> Self {
         Self {
             weights: ScoringWeights::default(),
-            recency_half_life: 86400.0,  // 1 day
+            recency_half_life: 86400.0, // 1 day
             max_results: 100,
             min_confidence: 0.0,
             tag_boosts: Vec::new(),
@@ -103,20 +110,59 @@ impl Default for RankConfig {
     }
 }
 
+/// Min-heap entry used for O(n log k) top-k selection.
+///
+/// `Ord` is reversed relative to the composite score so that `BinaryHeap`
+/// (a max-heap) pops the *lowest* scoring entry first.
+struct MinScore {
+    score: f64,
+    tile: RankedTile,
+}
+
+impl MinScore {
+    fn new(tile: RankedTile) -> Self {
+        let score = tile.composite_score;
+        Self { score, tile }
+    }
+}
+
+impl PartialEq for MinScore {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.total_cmp(&other.score) == Ordering::Equal
+    }
+}
+
+impl Eq for MinScore {}
+
+impl PartialOrd for MinScore {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MinScore {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.score.total_cmp(&self.score)
+    }
+}
+
 /// The ranking engine.
 pub struct TileRanker {
     config: RankConfig,
-    max_recency: f64,
 }
 
 impl TileRanker {
     pub fn new(config: RankConfig) -> Self {
-        // Precompute ln(2) / half_life for decay calculation
-        Self { config, max_recency: 0.0 }
+        Self { config }
     }
 
     /// Score a single tile. Stack-allocated, no heap allocation in hot path.
     pub fn score_tile(&self, tile: &Tile, now: f64) -> RankedTile {
+        self.score_tile_with_penalty(tile, now, self.config.room_penalty)
+    }
+
+    /// Score a single tile applying an explicit room penalty.
+    fn score_tile_with_penalty(&self, tile: &Tile, now: f64, penalty: f64) -> RankedTile {
         // Recency decay: exponential decay based on half-life
         let age = now - tile.recency;
         let recency_score = (-age * std::f64::consts::LN_2 / self.config.recency_half_life).exp();
@@ -138,9 +184,6 @@ impl TileRanker {
                 boost += b;
             }
         }
-
-        // Room penalty (cross-room queries penalize tiles from other rooms)
-        let penalty = self.config.room_penalty;
 
         // Weighted composite
         let w = &self.config.weights;
@@ -165,63 +208,58 @@ impl TileRanker {
 
     /// Rank a batch of tiles. Uses binary heap for O(n log k) top-k.
     pub fn rank(&self, tiles: &[Tile], now: f64) -> Vec<RankedTile> {
-        use std::collections::BinaryHeap;
-        use std::cmp::Ordering;
+        self.top_k(tiles.iter().map(|t| self.score_tile(t, now)))
+    }
 
-        #[derive(Eq, PartialEq)]
-        struct MinScore(RankedTile);
+    /// Rank with room affinity — tiles from the preferred room are not penalized.
+    ///
+    /// Tiles from `preferred_room` are scored with a room penalty of zero;
+    /// every other tile keeps the configured `room_penalty`.
+    pub fn rank_with_affinity(
+        &self,
+        tiles: &[Tile],
+        now: f64,
+        preferred_room: &str,
+    ) -> Vec<RankedTile> {
+        let penalty = self.config.room_penalty;
+        self.top_k(tiles.iter().map(|t| {
+            let tile_penalty = if t.room == preferred_room {
+                0.0
+            } else {
+                penalty
+            };
+            self.score_tile_with_penalty(t, now, tile_penalty)
+        }))
+    }
 
-        impl Ord for MinScore {
-            fn cmp(&self, other: &Self) -> Ordering {
-                other.0.composite_score.partial_cmp(&self.0.composite_score).unwrap_or(Ordering::Equal)
-            }
-        }
-        impl PartialOrd for MinScore {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
+    /// Keep the top-k scored tiles using a min-heap of size k.
+    fn top_k<I: IntoIterator<Item = RankedTile>>(&self, scored: I) -> Vec<RankedTile> {
         let k = self.config.max_results.max(1);
         let mut heap: BinaryHeap<MinScore> = BinaryHeap::with_capacity(k);
 
-        for tile in tiles {
-            let ranked = self.score_tile(tile, now);
-            if ranked.composite_score > 0.0 {
-                if heap.len() < k {
-                    heap.push(MinScore(ranked));
-                } else if ranked.composite_score > heap.peek().unwrap().0.composite_score {
+        for ranked in scored {
+            if ranked.composite_score <= 0.0 {
+                continue;
+            }
+            if heap.len() < k {
+                heap.push(MinScore::new(ranked));
+            } else if let Some(worst) = heap.peek() {
+                if ranked.composite_score > worst.score {
                     heap.pop();
-                    heap.push(MinScore(ranked));
+                    heap.push(MinScore::new(ranked));
                 }
             }
         }
 
-        let mut results: Vec<RankedTile> = heap.into_iter().map(|m| m.0).collect();
-        results.sort_by(|a, b| b.composite_score.partial_cmp(&a.composite_score).unwrap_or(std::cmp::Ordering::Equal));
+        let mut results: Vec<RankedTile> = heap.into_iter().map(|m| m.tile).collect();
+        results.sort_by(|a, b| b.composite_score.total_cmp(&a.composite_score));
         results
-    }
-
-    /// Rank with room affinity — boost tiles from preferred rooms.
-    pub fn rank_with_affinity(&self, tiles: &[Tile], now: f64, preferred_room: &str) -> Vec<RankedTile> {
-        let mut config = self.config.clone();
-        // Tiles from the preferred room get no penalty; others get room_penalty
-        let adjusted_tiles: Vec<Tile> = tiles.iter().map(|t| {
-            if t.room == preferred_room {
-                Tile { room: t.room.clone(), ..t.clone() }
-            } else {
-                Tile { room: t.room.clone(), ..t.clone() }
-            }
-        }).collect();
-        self.rank(&adjusted_tiles, now)
     }
 
     /// Batch score without ranking — returns all scores for analytics.
     pub fn score_all(&self, tiles: &[Tile], now: f64) -> Vec<RankedTile> {
-        let mut results: Vec<RankedTile> = tiles.iter()
-            .map(|t| self.score_tile(t, now))
-            .collect();
-        results.sort_by(|a, b| b.composite_score.partial_cmp(&a.composite_score).unwrap_or(std::cmp::Ordering::Equal));
+        let mut results: Vec<RankedTile> = tiles.iter().map(|t| self.score_tile(t, now)).collect();
+        results.sort_by(|a, b| b.composite_score.total_cmp(&a.composite_score));
         results
     }
 
@@ -239,8 +277,12 @@ impl TileRanker {
             min_score: scores.iter().cloned().fold(f64::INFINITY, f64::min),
             median_score: {
                 let mut s = scores.clone();
-                s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                if s.len() % 2 == 0 { (s[s.len()/2-1] + s[s.len()/2]) / 2.0 } else { s[s.len()/2] }
+                s.sort_by(|a, b| a.total_cmp(b));
+                if s.len().is_multiple_of(2) {
+                    (s[s.len() / 2 - 1] + s[s.len() / 2]) / 2.0
+                } else {
+                    s[s.len() / 2]
+                }
             },
         }
     }
@@ -257,7 +299,13 @@ pub struct RankStats {
 
 impl Default for RankStats {
     fn default() -> Self {
-        Self { count: 0, avg_score: 0.0, max_score: 0.0, min_score: 0.0, median_score: 0.0 }
+        Self {
+            count: 0,
+            avg_score: 0.0,
+            max_score: 0.0,
+            min_score: 0.0,
+            median_score: 0.0,
+        }
     }
 }
 
@@ -266,8 +314,15 @@ mod tests {
     use super::*;
 
     fn make_tile(id: &str, confidence: f64, recency: f64, relevance: f64) -> Tile {
-        Tile { id: id.to_string(), score: 0.0, confidence, recency, relevance,
-               room: "test".to_string(), tags: vec![] }
+        Tile {
+            id: id.to_string(),
+            score: 0.0,
+            confidence,
+            recency,
+            relevance,
+            room: "test".to_string(),
+            tags: vec![],
+        }
     }
 
     #[test]
@@ -286,13 +341,22 @@ mod tests {
 
     #[test]
     fn test_top_k() {
-        let mut config = RankConfig::default();
-        config.max_results = 2;
+        let config = RankConfig {
+            max_results: 2,
+            ..RankConfig::default()
+        };
         let ranker = TileRanker::new(config);
         let now = 1000000.0;
-        let tiles: Vec<Tile> = (0..10).map(|i| {
-            make_tile(&format!("tile-{}", i), 0.5 + i as f64 * 0.05, 999000.0 - i as f64 * 100.0, 0.5)
-        }).collect();
+        let tiles: Vec<Tile> = (0..10)
+            .map(|i| {
+                make_tile(
+                    &format!("tile-{}", i),
+                    0.5 + i as f64 * 0.05,
+                    999000.0 - i as f64 * 100.0,
+                    0.5,
+                )
+            })
+            .collect();
         let ranked = ranker.rank(&tiles, now);
         assert_eq!(ranked.len(), 2);
     }
@@ -308,16 +372,179 @@ mod tests {
 
     #[test]
     fn test_tag_boost() {
-        let mut config = RankConfig::default();
-        config.tag_boosts = vec![("important".to_string(), 0.5)];
+        let config = RankConfig {
+            tag_boosts: vec![("important".to_string(), 0.5)],
+            ..RankConfig::default()
+        };
         let ranker = TileRanker::new(config);
         let now = 1000000.0;
-        let boosted = ranker.score_tile(&Tile {
-            id: "boosted".into(), score: 0.0, confidence: 0.5, recency: 950000.0,
-            relevance: 0.5, room: "test".into(), tags: vec!["important".into()],
-        }, now);
+        let boosted = ranker.score_tile(
+            &Tile {
+                id: "boosted".into(),
+                score: 0.0,
+                confidence: 0.5,
+                recency: 950000.0,
+                relevance: 0.5,
+                room: "test".into(),
+                tags: vec!["important".into()],
+            },
+            now,
+        );
         let normal = ranker.score_tile(&make_tile("normal", 0.5, 950000.0, 0.5), now);
         assert!(boosted.composite_score > normal.composite_score);
+    }
+
+    #[test]
+    fn test_room_penalty_is_applied() {
+        let config = RankConfig {
+            room_penalty: 0.5,
+            ..RankConfig::default()
+        };
+        let ranker = TileRanker::new(config);
+        let now = 1000000.0;
+        let scored = ranker.score_tile(&make_tile("penalized", 0.5, 999000.0, 0.5), now);
+        assert_eq!(scored.breakdown.penalty, 0.5);
+        assert!(scored.composite_score > 0.0);
+    }
+
+    #[test]
+    fn test_rank_with_affinity_prefers_room() {
+        // Regression: affinity ranking used to be a no-op — every tile was scored
+        // with the room penalty regardless of the preferred room.
+        let config = RankConfig {
+            room_penalty: 0.5,
+            ..RankConfig::default()
+        };
+        let ranker = TileRanker::new(config);
+        let now = 1000000.0;
+        let tiles = vec![
+            Tile {
+                id: "other-room".into(),
+                score: 0.0,
+                confidence: 0.5,
+                recency: 999000.0,
+                relevance: 0.5,
+                room: "other".into(),
+                tags: vec![],
+            },
+            Tile {
+                id: "preferred-room".into(),
+                score: 0.0,
+                confidence: 0.5,
+                recency: 999000.0,
+                relevance: 0.5,
+                room: "keep".into(),
+                tags: vec![],
+            },
+        ];
+
+        let ranked = ranker.rank_with_affinity(&tiles, now, "keep");
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].id, "preferred-room");
+        assert_eq!(ranked[0].breakdown.penalty, 0.0);
+        assert_eq!(ranked[1].breakdown.penalty, 0.5);
+        assert!((ranked[0].composite_score - ranked[1].composite_score - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_rank_with_affinity_keeps_unpenalized_order() {
+        // With no room penalty configured, affinity must not change the ranking.
+        let ranker = TileRanker::new(RankConfig::default());
+        let now = 1000000.0;
+        let tiles = vec![
+            make_tile("a", 0.5, 999000.0, 0.5),
+            make_tile("b", 0.9, 999000.0, 0.9),
+        ];
+        let plain = ranker.rank(&tiles, now);
+        let affinity = ranker.rank_with_affinity(&tiles, now, "test");
+        assert_eq!(plain[0].id, affinity[0].id);
+        assert_eq!(plain[1].id, affinity[1].id);
+    }
+
+    #[test]
+    fn test_top_k_keeps_the_highest_scores() {
+        // Regression: the min-heap comparator must keep the highest scoring tiles.
+        let config = RankConfig {
+            max_results: 3,
+            ..RankConfig::default()
+        };
+        let ranker = TileRanker::new(config);
+        let now = 1000000.0;
+        let tiles: Vec<Tile> = (0..12)
+            .map(|i| {
+                make_tile(
+                    &format!("tile-{}", i),
+                    0.1 + i as f64 * 0.07,
+                    999000.0,
+                    0.1 + i as f64 * 0.07,
+                )
+            })
+            .collect();
+        let expected: Vec<String> = tiles.iter().map(|t| t.id.clone()).rev().take(3).collect();
+        let ranked = ranker.rank(&tiles, now);
+        assert_eq!(ranked.len(), 3);
+        let ids: Vec<String> = ranked.iter().map(|r| r.id.clone()).collect();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn test_zero_score_tiles_are_dropped() {
+        // A tile whose composite score is clamped to zero must not show up in
+        // the ranking results.
+        let config = RankConfig {
+            room_penalty: 10.0,
+            ..RankConfig::default()
+        };
+        let ranker = TileRanker::new(config);
+        let now = 1000000.0;
+        let tiles = vec![Tile {
+            id: "dead".into(),
+            score: 0.0,
+            confidence: 0.0,
+            recency: 0.0,
+            relevance: 0.0,
+            room: "test".into(),
+            tags: vec![],
+        }];
+        assert!(ranker.rank(&tiles, now).is_empty());
+    }
+
+    #[test]
+    fn test_composite_score_is_clamped_at_zero() {
+        let config = RankConfig {
+            room_penalty: 10.0,
+            ..RankConfig::default()
+        };
+        let ranker = TileRanker::new(config);
+        let now = 1000000.0;
+        let scored = ranker.score_tile(&make_tile("clamped", 0.5, 999000.0, 0.5), now);
+        assert_eq!(scored.composite_score, 0.0);
+    }
+
+    #[test]
+    fn test_stats_median_of_even_count() {
+        let ranker = TileRanker::new(RankConfig::default());
+        let now = 1000000.0;
+        let tiles = vec![
+            make_tile("a", 0.5, 999000.0, 0.5),
+            make_tile("b", 0.7, 998000.0, 0.7),
+        ];
+        let ranked = ranker.rank(&tiles, now);
+        let stats = ranker.stats(&ranked);
+        assert_eq!(stats.count, 2);
+        let expected = (ranked[0].composite_score + ranked[1].composite_score) / 2.0;
+        assert!((stats.median_score - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_stats_of_empty_result_is_default() {
+        let ranker = TileRanker::new(RankConfig::default());
+        let stats = ranker.stats(&[]);
+        assert_eq!(stats.count, 0);
+        assert_eq!(stats.avg_score, 0.0);
+        assert_eq!(stats.max_score, 0.0);
+        assert_eq!(stats.min_score, 0.0);
+        assert_eq!(stats.median_score, 0.0);
     }
 
     #[test]
